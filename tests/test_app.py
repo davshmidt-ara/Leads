@@ -120,6 +120,46 @@ class AppApiTests(unittest.TestCase):
         self.assertIn("Zest Juice", text)
         self.assertIn("first_name", text.splitlines()[0])
 
+    def test_memo_import_and_suggestions(self):
+        cats = self.call("categories?lat=30.27&lon=-97.74&radius_km=5")[1]
+        self.assertIn("smoothie_juice_bar", cats["suggested"])              # from the juice-bar ICP keywords
+
+        csv_text = ("\ufeffCompany Name,Email Address,Telephone,City\n"
+                    "Kiwi Kitchen,owner@kiwikitchen.com,512-555-0109,Austin\n"
+                    "Typo Bistro,chef@typobistro.com.com,,Austin\n"
+                    ",,,\n")
+        code, out = self.call("import", {"csv": csv_text, "source": "trade show/2026"})
+        self.assertEqual((code, out), (200, {"rows": 3, "new": 2}))
+        leads = {l["display"]: l for l in self.call("leads")[1]["leads"]}
+        self.assertEqual(leads["Kiwi Kitchen"]["source"], "trade_show_2026")
+        typo = self.call(f"lead?id={leads['Typo Bistro']['id']}")[1]
+        self.assertFalse(typo["email"])
+        self.assertIn("email removed", typo["notes"])
+        self.assertEqual(self.call("import", {"csv": "  "})[0], 400)
+
+        kid = leads["Kiwi Kitchen"]["id"]
+        self.assertEqual(self.call("memo", {"id": kid, "text": "Call after 2pm, ask for Ana"})[1], {"saved": True})
+        self.assertEqual(self.call(f"lead?id={kid}")[1]["memo"], "Call after 2pm, ask for Ana")
+        self.assertEqual(self.call("memo", {"id": 999, "text": "x"})[0], 404)
+
+    def test_snapshot_is_self_contained(self):
+        from leadgen import snapshot
+        self.call("import", {"csv": "Company,Email\nKiwi </script> Kitchen,owner@kiwikitchen.com\n"})
+        out = os.path.join(self.tmp, "snap.html")
+        snapshot.build("fruits", out, log=lambda m: None)
+        with open(out, encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn("const DEMO=", page)
+        self.assertIn("owner@kiwikitchen.com", page)
+        self.assertNotIn("fetch('/api/'", page)                     # no server calls left
+        self.assertEqual(page.count("</script>"), 1)                 # lead text cannot close the script early
+        self.assertIn("smoothie_juice_bar", page)                    # business types baked in
+
+    def test_big_import_is_accepted(self):
+        rows = "".join(f"Shop {i},s{i}@shop{i}.com\n" for i in range(9000))
+        code, out = self.call("import", {"csv": "Company,Email\n" + rows})
+        self.assertEqual((code, out["new"]), (200, 9000))
+
     def test_bad_input_is_explained(self):
         self.assertIn("latitude", self.call("find", {"categories": ["cafe"]})[1]["error"].lower())
         ok = {"lat": 30, "lon": -97, "radius_km": 5}

@@ -2,15 +2,18 @@
 
 Read this first in a new session, then README.md and .claude/skills/leadgen/SKILL.md.
 
-## State (v0.3)
+## State (v0.4)
 - Branch `claude/sleepy-babbage-p875vh`. Toolkit in `leadgen/`, skill in `.claude/skills/leadgen/`.
 - Worked example: `businesses/fruits/` (fictional fruit supplier, Austin TX).
-- 48 offline tests pass: `python -m unittest discover -s tests` (needs `pip install pyarrow`).
+- 60 offline tests pass: `python -m unittest discover -s tests` (needs `pip install pyarrow`).
 
 ## What has run against real data
 - **Overture source: yes.** Read live from the public S3 bucket (release 2026-10-21.0). For the fruit
-  config it produced 1,196 real Austin leads (790 with email, 1,152 with phone). The interactive app
-  (`python -m leadgen app fruits`) was driven end to end in a browser on that data.
+  config it produces 1,253 real Austin leads (818 with email, 1,209 with phone; 28 chains, 76 multi-site
+  owners; 2 mistyped emails dropped). Also checked on Manchester dentists (directory URLs such as nhs.uk no
+  longer create false chains). The interactive app was driven end to end in a browser on that data:
+  suggested types, find, CSV import (re-import gives 0 duplicates), notes, outcome -> next lead, and the
+  offline `snapshot` file.
 - **Not yet:** osm (Overpass), reddit, apollo, Nominatim place lookup and website email enrichment are
   blocked by the cloud sandbox's network policy (proxy 403), so they are tested against mocks or a local
   test site only. Google Places' host is reachable but needs the user's API key.

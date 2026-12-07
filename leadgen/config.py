@@ -8,6 +8,9 @@ ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 
 DEFAULT_SCORING = {
     "has_email": 20,
+    "own_domain_email": 5,    # email on the business's own website domain
+    "chain_penalty": 10,      # big chain or national brand: buys centrally, rarely from a local supplier
+    "multi_site_bonus": 5,    # local group with a few sites: one decision maker, a bigger order
     "has_phone": 10,
     "has_website": 5,
     "title_match": 20,

@@ -108,6 +108,8 @@ def main(argv=None):
     s.add_argument("--source", required=True)
     s = add("app", "open the interactive Lead Finder on this computer")
     s.add_argument("--port", type=int, default=8000)
+    s = add("snapshot", "save the app with your current leads as one HTML file to open or share")
+    s.add_argument("--out", help="file to write (default: businesses/<slug>/exports/lead-finder.html)")
     s = add("serve", "run the landing page, lead form and dashboard")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8000)
@@ -139,12 +141,20 @@ def main(argv=None):
                 sys.exit('Add "overture": {"around": [lat, lon, radius_m]} to sources in business.json first.')
             _table([{"category": c, "places": n, "with_email": m} for c, n, m in overture.categories(sc, a.text)[:200]])
             return 0
+        if a.cmd == "snapshot":
+            from . import snapshot
+            out = a.out or os.path.join(config.business_dir(a.slug), "exports", "lead-finder.html")
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+            snapshot.build(a.slug, out)
+            return 0
         if a.cmd == "app":
             from .server import serve
             token = os.environ.get("LEADGEN_ADMIN_TOKEN", "")
             serve(a.slug, "127.0.0.1", a.port, open_app=not token, home="app")
             return 0
         store = Store(config.db_path(a.slug))
+        if a.cmd in ("collect", "import"):
+            store.batch().__enter__()                   # commit in blocks of 500; close() commits the rest
         if a.cmd == "collect":
             for name, mod in REGISTRY.items():
                 sc = cfg["sources"].get(name)

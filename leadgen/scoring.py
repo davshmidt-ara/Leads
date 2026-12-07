@@ -1,6 +1,8 @@
 """Transparent rule-based lead scoring driven by the business's ICP + scoring weights."""
 import re
 
+from .db import domain
+
 
 def _text(lead):
     return " ".join(str(lead.get(k) or "") for k in
@@ -29,6 +31,9 @@ def score(lead, cfg):
     s = 0
     if lead.get("email"):
         s += w["has_email"]
+        site, mail = domain(lead.get("website")), lead["email"].split("@")[-1]
+        if site and (mail == site or mail.endswith("." + site)):
+            s += w["own_domain_email"]          # a real business mailbox, not a personal or shared one
     if lead.get("phone"):
         s += w["has_phone"]
     if lead.get("website"):
@@ -46,6 +51,11 @@ def score(lead, cfg):
     s += min(hits * w["intent_phrase"], w["intent_cap"])
     if lead.get("source") == "inbound":
         s += w["inbound_bonus"]
+    notes = lead.get("notes") or ""
+    if "chain:" in notes:
+        s -= w["chain_penalty"]                 # chains usually buy centrally
+    elif "multi-site:" in notes:
+        s += w["multi_site_bonus"]
     if any(has(k, text) for k in icp.get("keywords_exclude", [])):
         s -= w["exclude_penalty"]
     return max(0, min(100, s))
@@ -57,6 +67,13 @@ def tier(s, cfg):
 
 
 def score_all(store, cfg):
+    n = 0
+    with store.batch():
+        n = _score_all(store, cfg)
+    return n
+
+
+def _score_all(store, cfg):
     n = 0
     for lead in store.all():
         new = score(lead, cfg)

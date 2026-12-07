@@ -42,6 +42,8 @@ ROWS = (
         place(9105, "Dive Inn", "dive_bar", -97.745, 30.275, hier=["food_and_drink", "bar", "dive_bar"], emails=["d@dive.test"]),
         place(9106, "Edge Cafe", "cafe", -97.60, 30.27, emails=["e@edge.test"]),                    # in box, outside radius
     ]
+    + [place(9300 + i, "Hill Bakery", "cafe", -97.74 + i * 0.0002, 30.268, web=["https://hillbakery.test"])
+       for i in range(4)]                                                  # local group: 4 sites, one owner
     + [place(9200 + i, "MegaBrew", "cafe", -97.74 + i * 0.0001, 30.27, wd="Q1", brand="MegaBrew",
              emails=[f"s{i}@megabrew.test"] if i == 2 else None) for i in range(5)]
 )
@@ -104,7 +106,7 @@ class OvertureTests(unittest.TestCase):
     def test_collect_filters_and_maps_fields(self):
         leads = {l["name"]: l for l in self.collect()}
         # closed, low-confidence, wrong category, out-of-radius and far-away rows are all dropped
-        self.assertEqual(sorted(leads), ["Corner Cafe", "Dive Inn", "MegaBrew", "Zest Juice"])
+        self.assertEqual(sorted(leads), ["Corner Cafe", "Dive Inn", "Hill Bakery", "MegaBrew", "Zest Juice"])
         z = leads["Zest Juice"]
         self.assertEqual((z["email"], z["phone"], z["website"]), ("hello@zest.test", "+15125550100", "https://zest.test"))
         self.assertEqual(z["location"], "9100 Main St, Testville, TX 00001")
@@ -113,7 +115,10 @@ class OvertureTests(unittest.TestCase):
         self.assertTrue(z["url"].startswith("https://www.google.com/maps/search/"))
         # five MegaBrew branches collapse into one lead, keeping the branch that has an email
         self.assertEqual(leads["MegaBrew"]["email"], "s2@megabrew.test")
-        self.assertIn("5 locations in area", leads["MegaBrew"]["notes"])
+        self.assertIn("chain: national brand, 5 locations in area", leads["MegaBrew"]["notes"])
+        # a local group with a few sites is one lead marked multi-site, not penalised as a chain
+        self.assertIn("multi-site: 4 locations in area", leads["Hill Bakery"]["notes"])
+        self.assertNotIn("chain:", leads["Hill Bakery"]["notes"])
         # "bar" matches through the category hierarchy
         self.assertIn("Dive Inn", leads)
 
@@ -121,7 +126,9 @@ class OvertureTests(unittest.TestCase):
         self.assertEqual([l["name"] for l in self.collect()][0], "Zest Juice")           # first category first
         self.assertEqual(len(self.collect(per_category=1)), 3)
         self.assertEqual(len(self.collect(limit=2)), 2)
-        self.assertNotIn("MegaBrew", [l["name"] for l in self.collect(skip_chains=True)])
+        names = [l["name"] for l in self.collect(skip_chains=True)]
+        self.assertNotIn("MegaBrew", names)
+        self.assertIn("Hill Bakery", names)                                    # local groups are kept
         self.assertIn("Doubtful Cafe", [l["name"] for l in self.collect(min_confidence=0.1)])
         self.assertEqual([l["name"] for l in self.collect(categories=["*juice*"])], ["Zest Juice"])
 
@@ -138,7 +145,7 @@ class OvertureTests(unittest.TestCase):
 
     def test_categories_listing(self):
         cats = dict((c, (n, m)) for c, n, m in overture.categories(self.sc, log=self.quiet))
-        self.assertEqual(cats["cafe"], (7, 2))                       # open cafes in radius; two have email
+        self.assertEqual(cats["cafe"], (11, 2))                     # open cafes in radius; two have email
         self.assertEqual(cats["smoothie_juice_bar"], (1, 1))
         self.assertEqual([c for c, _, _ in overture.categories(self.sc, "juice", log=self.quiet)], ["smoothie_juice_bar"])
 

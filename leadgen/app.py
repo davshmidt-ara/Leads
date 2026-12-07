@@ -11,9 +11,9 @@ import re
 import threading
 import time
 
-from . import config, enrich, geo, outreach, scoring
+from . import config, csvio, enrich, geo, outreach, scoring
 from .db import STATUSES, Store, display_name
-from .sources import overture
+from .sources import REGISTRY, overture
 
 CAT_RE = re.compile(r"^[a-z0-9_*?]{1,60}$")
 
@@ -43,7 +43,7 @@ class App:
                  channel=outreach.channel_for(lead), due=outreach.is_due(lead, self.cfg),
                  has_draft=bool(lead["draft"]))
         if full:
-            d.update(signal=lead["signal"], notes=lead["notes"], draft=lead["draft"] or "",
+            d.update(signal=lead["signal"], notes=lead["notes"], draft=lead["draft"] or "", memo=lead["memo"] or "",
                      max_touches=outreach.max_touches(lead, self.cfg))
         return d
 
@@ -143,7 +143,15 @@ class App:
         p = {k: (q.get(k) or [""])[0] for k in ("lat", "lon", "radius_km")}
         text = (q.get("q") or [""])[0].strip().lower()
         cats = overture.categories({"around": self._area(p)}, text, log=lambda m: None)
-        return {"categories": [{"cat": c, "n": n, "email": m} for c, n, m in cats[:300]], "more": max(0, len(cats) - 300)}
+        names = [c for c, _, _ in cats]                 # already sorted by how many there are
+        segs = sorted(self.cfg["icp"].get("segments", []), key=lambda g: -g.get("weight", 0))
+        skip = overture.suggest(self.cfg["icp"].get("keywords_exclude", []), names)
+        suggested = []
+        for seg in segs:                               # best-paying segments first, a few types each
+            fresh = [c for c in overture.suggest(seg.get("keywords", []), names) if c not in suggested and c not in skip]
+            suggested += fresh[:6]                     # the most common matching types in this area
+        return {"categories": [{"cat": c, "n": n, "email": m} for c, n, m in cats[:300]],
+                "suggested": suggested[:40], "more": max(0, len(cats) - 300)}
 
     def locate(self, q):
         place = (q.get("q") or [""])[0].strip()
@@ -203,17 +211,30 @@ class App:
         self.cfg = config.load(self.slug)
         sc = self.cfg["sources"]["overture"]
 
+        others = [n for n in self.cfg["sources"] if n != "overture" and n in REGISTRY] if p.get("all_sources") else []
+
         def work(log):
             store = self.store()
             try:
-                new = total = 0
-                for lead in overture.collect(self.cfg, sc, log=log):
-                    total += 1
-                    new += store.add("overture", lead)
-                log(f"{total} businesses matched, {new} new leads added ({total - new} already in your list).")
-                scoring.score_all(store, self.cfg)
-                n = outreach.draft_all(store, self.cfg, min_score=self.cfg["scoring"]["warm"])
-                log(f"Scored everything and wrote {n} outreach drafts.")
+                with store.batch():                     # commits every 500 rows, not every row
+                    new = total = 0
+                    for lead in overture.collect(self.cfg, sc, log=log):
+                        total += 1
+                        new += store.add("overture", lead)
+                    log(f"{total} businesses matched, {new} new leads added ({total - new} already in your list).")
+                    for name in others:                     # the other sources set up in business.json
+                        n_new = n_all = 0
+                        log(f"Searching {name}...")
+                        try:
+                            for lead in REGISTRY[name].collect(self.cfg, self.cfg["sources"][name]):
+                                n_all += 1
+                                n_new += store.add(name, lead)
+                        except (config.ConfigError, OSError, ValueError, KeyError) as ex:
+                            log(f"{name} stopped after {n_all}: {ex}")
+                        log(f"{name}: {n_all} found, {n_new} new.")
+                    scoring.score_all(store, self.cfg)
+                    n = outreach.draft_all(store, self.cfg, min_score=self.cfg["scoring"]["warm"])
+                    log(f"Scored everything and wrote {n} outreach drafts.")
             finally:
                 store.close()
 
@@ -247,6 +268,32 @@ class App:
             store.close()
         return {"updated": done}
 
+    def memo(self, p):
+        store = self.store()
+        try:
+            lead = store.get(int(p.get("id") or 0))
+            if not lead:
+                raise ApiError("Lead not found.", 404)
+            store.update(lead["id"], memo=str(p.get("text") or "")[:5000])
+            return {"saved": True}
+        finally:
+            store.close()
+
+    def import_csv(self, p):
+        text, label = p.get("csv") or "", re.sub(r"[^\w.-]+", "_", str(p.get("source") or "import"))[:40]
+        if not text.strip():
+            raise ApiError("The file is empty.")
+        store = self.store()
+        try:
+            rows = list(csvio.parse(io.StringIO(text)))
+            with store.batch():
+                new = sum(store.add(label, r) for r in rows)
+            scoring.score_all(store, self.cfg)
+            outreach.draft_all(store, self.cfg, min_score=self.cfg["scoring"]["warm"])
+        finally:
+            store.close()
+        return {"rows": len(rows), "new": new}
+
     def draft(self, p):
         store = self.store()
         try:
@@ -262,7 +309,7 @@ class App:
             store.close()
 
     GET = {"state": state, "leads": leads, "lead": lead, "categories": categories, "locate": locate, "report": report}
-    POST = {"find": find, "enrich": enrich, "mark": mark, "draft": draft}
+    POST = {"find": find, "enrich": enrich, "mark": mark, "draft": draft, "memo": memo, "import": import_csv}
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -324,12 +371,14 @@ padding:16px;overflow:auto;transform:translateX(105%);transition:transform .18s;
   <div class="row"><div style="flex:2 1 220px"><label for="catq">Filter business types</label><input id="catq" placeholder="e.g. cafe, dentist, gym"></div>
    <div style="flex:0"><button class="b" id="loadcats">Show types in this area</button></div></div>
   <div class="sub" id="cathint" style="margin-top:8px">Selected types are searched in the order you pick them.</div>
+  <div id="sugbox" hidden style="margin-top:8px"><span class="sub">Suggested from your customer segments:</span> <button class="b" id="addsug">Add all suggested</button><div class="chips" id="sug"></div></div>
   <div class="chips" id="picked"></div><div class="chips" id="cats"></div></div>
  <div class="card"><h2>3. Search</h2>
   <div class="row"><div><label for="conf">Minimum data confidence</label><select id="conf"><option value="0.5">0.5 - more results</option>
    <option value="0.6">0.6</option><option value="0.7">0.7 - balanced</option><option value="0.85">0.85 - most reliable</option></select></div>
    <div><label for="percat">Max leads per type</label><input id="percat" inputmode="numeric"></div>
    <div><label for="chains">Chains</label><select id="chains"><option value="0">Keep (one lead per chain)</option><option value="1">Skip chains</option></select></div>
+   <div><label for="others">Other sources</label><select id="others"><option value="0">Overture only (free)</option><option value="1">Also the others in business.json</option></select></div>
    <div style="flex:0"><button class="b p" id="go">Find leads</button></div></div>
   <div class="row" style="margin-top:10px"><div class="sub">Many businesses list a website but no email.</div>
    <div style="flex:0"><button class="b" id="enrich">Find missing emails (25 sites)</button></div></div>
@@ -345,6 +394,7 @@ padding:16px;overflow:auto;transform:translateX(105%);transition:transform .18s;
   <div><label for="fseg">Segment</label><select id="fseg"></select></div>
   <div><label for="fstatus">Status</label><select id="fstatus"></select></div>
   <div><label for="fhas">Has</label><select id="fhas"><option value="">Anything</option><option value="email">Email</option><option value="phone">Phone</option></select></div>
+  <div style="flex:0"><label class="b" for="csvin" style="display:inline-block;border:1px solid var(--line);border-radius:8px;padding:8px 12px;cursor:pointer;color:var(--ink);font-size:15px;margin:0">Import CSV</label><input type="file" id="csvin" accept=".csv,text/csv" hidden></div>
   <div style="flex:0"><a class="b" id="csv" style="text-decoration:none;display:inline-block;border:1px solid var(--line);border-radius:8px;padding:8px 12px">Download CSV</a></div>
  </div><div class="sub" id="count" style="margin-top:8px"></div></div>
  <div class="card" style="padding:4px 6px"><table><thead><tr><th>Score</th><th>Business</th><th>Contact</th><th class="hide-s">Segment</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>
@@ -359,7 +409,8 @@ padding:16px;overflow:auto;transform:translateX(105%);transition:transform .18s;
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let S=null, picked=[], allCats=[], pollT=null;
+let S=null, picked=[], allCats=[], pollT=null, ORDER=[];
+const setOrder=t=>{if(t===tab)ORDER=[...document.querySelectorAll(`#${t} tr[data-id]`)].map(r=>+r.dataset.id)};
 async function api(path,body){
   const opt={headers:{'X-Token':TOKEN,'X-Leadgen':'1'}};
   if(body!==undefined){opt.method='POST';opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body)}
@@ -394,18 +445,23 @@ function drawPicked(){
   $('picked').innerHTML=picked.map(c=>`<span class="chip on" data-c="${esc(c)}">${esc(c.replace(/_/g,' '))} &times;</span>`).join('');
   drawCats();
 }
+let suggested=[];
+const chip=c=>`<span class="chip" data-c="${esc(c.cat)}">${esc(c.cat.replace(/_/g,' '))} <small>${c.n} / ${c.email} with email</small></span>`;
 function drawCats(){
   const f=$('catq').value.trim().toLowerCase().replace(/\s+/g,'_');
+  const sug=allCats.filter(c=>suggested.includes(c.cat)&&!picked.includes(c.cat));
+  $('sugbox').hidden=!sug.length; $('sug').innerHTML=sug.map(chip).join('');
   $('cats').innerHTML=allCats.filter(c=>!picked.includes(c.cat)&&c.cat.includes(f)).slice(0,120)
-   .map(c=>`<span class="chip" data-c="${esc(c.cat)}">${esc(c.cat.replace(/_/g,' '))} <small>${c.n} / ${c.email} with email</small></span>`).join('');
+   .map(chip).join('');
 }
 $('picked').onclick=e=>{const c=e.target.closest('.chip');if(c){picked=picked.filter(x=>x!==c.dataset.c);drawPicked()}};
-$('cats').onclick=e=>{const c=e.target.closest('.chip');if(c){picked.push(c.dataset.c);drawPicked()}};
+$('cats').onclick=$('sug').onclick=e=>{const c=e.target.closest('.chip');if(c){picked.push(c.dataset.c);drawPicked()}};
+$('addsug').onclick=()=>{allCats.filter(c=>suggested.includes(c.cat)&&!picked.includes(c.cat)).forEach(c=>picked.push(c.cat));drawPicked()};
 $('catq').oninput=drawCats;
 const area=()=>({lat:$('lat').value,lon:$('lon').value,radius_km:$('km').value});
 $('loadcats').onclick=async()=>{
   const b=$('loadcats');b.disabled=true;b.textContent='Loading (first time for an area takes ~30s)...';msg($('findmsg'),'');
-  try{const a=area();const r=await api('categories?'+new URLSearchParams(a));allCats=r.categories;drawCats();
+  try{const a=area();const r=await api('categories?'+new URLSearchParams(a));allCats=r.categories;suggested=r.suggested||[];drawCats();
       $('cathint').textContent=`${allCats.length}${r.more?'+':''} business types found here. Click to select; selected types are searched in the order you pick them.`}
   catch(e){msg($('findmsg'),e.message,true)} b.disabled=false;b.textContent='Show types in this area';
 };
@@ -416,7 +472,7 @@ $('locate').onclick=async()=>{
 };
 $('places').onclick=e=>{const c=e.target.closest('.chip');if(c&&c.dataset.lat){$('lat').value=c.dataset.lat;$('lon').value=c.dataset.lon;allCats=[];drawCats()}};
 $('go').onclick=async()=>{
-  msg($('findmsg'),'');try{await api('find',{...area(),categories:picked,min_confidence:$('conf').value,per_category:$('percat').value,skip_chains:$('chains').value==='1'});
+  msg($('findmsg'),'');try{await api('find',{...area(),categories:picked,min_confidence:$('conf').value,per_category:$('percat').value,skip_chains:$('chains').value==='1',all_sources:$('others').value==='1'});
    showJob({running:true,kind:'find',log:['Starting...']})}catch(e){msg($('findmsg'),e.message,true)}
 };
 $('enrich').onclick=async()=>{msg($('findmsg'),'');try{await api('enrich',{limit:25});showJob({running:true,kind:'enrich',log:['Starting...']})}catch(e){msg($('findmsg'),e.message,true)}};
@@ -430,13 +486,18 @@ function rowHtml(l){
 async function loadLeads(){
   const p=new URLSearchParams({q:$('q').value,tier:$('ftier').value,segment:$('fseg').value,status:$('fstatus').value,has:$('fhas').value});
   const r=await api('leads?'+p); $('rows').innerHTML=r.leads.map(rowHtml).join('')||'<tr><td colspan=5 class="sub">No leads match. Use "Find leads" to add some.</td></tr>';
-  $('count').textContent=`${r.total} leads`+(r.total>r.leads.length?` (showing the top ${r.leads.length})`:'');
+  setOrder('leads'); $('count').textContent=`${r.total} leads`+(r.total>r.leads.length?` (showing the top ${r.leads.length})`:'');
   $('csv').href='/api/export.csv?token='+encodeURIComponent(TOKEN);
 }
+$('csvin').onchange=async e=>{const f=e.target.files[0];if(!f)return;
+  if(f.size>5e6){alert('File is over 5 MB. Split it or use: python -m leadgen import');return}
+  const label=prompt('Where is this list from? (e.g. linkedin, trade_show)','import');if(label===null)return;
+  try{const r=await api('import',{csv:await f.text(),source:label});alert(`${r.rows} rows read, ${r.new} new leads added.`);await refresh();loadLeads()}
+  catch(err){alert(err.message)} e.target.value=''};
 async function loadToday(){
   const r=await api('leads?view=today');
   $('todaybody').innerHTML=r.groups.length?r.groups.map(g=>`<div class="grp">${TITLES[g.key]} (${g.leads.length})</div><div class="card" style="padding:4px 6px"><table><tbody>${g.leads.map(rowHtml).join('')}</tbody></table></div>`).join('')
-   :'<div class="card">Nothing to do yet. Use "Find leads" first.</div>';
+   :'<div class="card">Nothing to do yet. Use "Find leads" first.</div>'; setOrder('today');
 }
 async function loadResults(){
   const r=await api('report'); const t=rows=>rows.length?`<table><thead><tr><th>Group</th><th>Leads</th><th>With email</th><th>Contacted</th><th>Replied</th><th>Won</th><th>Reply rate</th></tr></thead><tbody>${rows.map(x=>
@@ -456,15 +517,21 @@ async function openLead(id){
   const l=await api('lead?id='+id), d=$('drawer');
   const kv=[['Score',`<span class="score ${l.tier}">${l.score}</span> ${l.tier}${l.segment?' - '+esc(l.segment):''}`],['Email',esc(l.email||'-')],
    ['Phone',l.phone?`<a href="tel:${esc(l.phone)}">${esc(l.phone)}</a>`:'-'],['Website',/^https?:\/\//.test(l.website||'')?`<a href="${esc(l.website)}" target="_blank" rel="noreferrer noopener">${esc(l.website)}</a>`:esc(l.website||'-')],
-   ['Address',esc(l.location||'-')],['Why',esc(l.signal||'-')],['Notes',esc(l.notes||'-')],['Status',`${esc(l.status)} - ${l.touches} of ${l.max_touches} messages sent`]];
-  d.innerHTML=`<div style="display:flex;justify-content:space-between;gap:8px"><h2>${esc(l.display)}</h2><button class="b" id="dx">Close</button></div>
+   ['Address',esc(l.location||'-')],['Why',esc(l.signal||'-')],['Source notes',esc(l.notes||'-')],['Status',`${esc(l.status)} - ${l.touches} of ${l.max_touches} messages sent`]];
+  const pos=ORDER.indexOf(+id), next=pos>=0?ORDER[pos+1]:undefined;
+  d.innerHTML=`<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start"><h2>${esc(l.display)}</h2>
+   <div style="display:flex;gap:6px">${next?'<button class="b" id="dnext" title="Next lead (n)">Next &rsaquo;</button>':''}<button class="b" id="dx">Close</button></div></div>
+   ${pos>=0?`<div class="sub">${pos+1} of ${ORDER.length} in this list</div>`:''}
    <div class="kv">${kv.map(([k,v])=>`<span>${k}</span><div>${v}</div>`).join('')}</div>
    ${/^https?:\/\//.test(l.url||'')?`<a href="${esc(l.url)}" target="_blank" rel="noreferrer noopener">Open on map</a>`:''}
    <h2 style="margin-top:14px">${l.touches?'Follow-up':'First'} message (${esc(l.channel)})</h2>
    <textarea id="dtext" aria-label="Message draft">${esc(l.draft)}</textarea>
    <div class="acts"><button class="b" id="dsave">Save edits</button><button class="b" id="dregen">Rewrite from template</button><button class="b" id="dcopy">Copy</button>
     ${l.email?`<a class="b" id="dmail" style="text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:8px 12px" href="#">Open in my email app</a>`:''}</div>
-   <div class="sub" style="margin-top:6px">Nothing is sent from here. Send it yourself, then record what happened:</div>
+   <label for="dmemo" style="margin-top:12px">My notes (call-back times, who to ask for...)</label>
+   <textarea id="dmemo" style="min-height:70px">${esc(l.memo)}</textarea>
+   <div class="acts"><button class="b" id="dmemosave">Save notes</button></div>
+   <div class="sub" style="margin-top:6px">Nothing is sent from here. Send it yourself, then record what happened (the next lead opens automatically):</div>
    <div class="acts"><button class="b p" data-s="contacted">I sent it</button><button class="b" data-s="replied">They replied</button><button class="b" data-s="qualified">Qualified</button>
     <button class="b" data-s="won">Won</button><button class="b" data-s="lost">Lost</button><button class="b" data-s="do_not_contact">Do not contact</button></div><div class="msg" id="dmsg" hidden></div>`;
   d.classList.add('on');$('shade').classList.add('on');
@@ -473,9 +540,16 @@ async function openLead(id){
   $('dregen').onclick=async()=>{const r=await api('draft',{id:l.id});$('dtext').value=r.draft;msg($('dmsg'),'Rewritten from the template.')};
   $('dcopy').onclick=async()=>{try{await navigator.clipboard.writeText($('dtext').value);msg($('dmsg'),'Copied.')}catch(e){$('dtext').select();msg($('dmsg'),'Press Ctrl/Cmd+C to copy.')}};
   if($('dmail'))$('dmail').onclick=e=>{e.currentTarget.href=mailto({...l,draft:$('dtext').value})};
-  d.querySelectorAll('[data-s]').forEach(b=>b.onclick=async()=>{await api('mark',{ids:[l.id],status:b.dataset.s});closeLead();await refresh();show(tab)});
+  $('dmemosave').onclick=async()=>{await api('memo',{id:l.id,text:$('dmemo').value});msg($('dmsg'),'Notes saved.')};
+  if($('dnext'))$('dnext').onclick=()=>openLead(next);
+  d.querySelectorAll('[data-s]').forEach(b=>b.onclick=async()=>{
+    if($('dmemo').value!==(l.memo||''))await api('memo',{id:l.id,text:$('dmemo').value});
+    await api('mark',{ids:[l.id],status:b.dataset.s});await refresh();
+    if(next){openLead(next)}else{closeLead()} show(tab)});
 }
-function closeLead(){$('drawer').classList.remove('on');$('shade').classList.remove('on')}
-$('shade').onclick=closeLead;document.addEventListener('keydown',e=>{if(e.key==='Escape')closeLead()});
+function closeLead(){/* keep list position */$('drawer').classList.remove('on');$('shade').classList.remove('on')}
+$('shade').onclick=closeLead;
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeLead();
+  if(e.key==='n'&&$('drawer').classList.contains('on')&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)&&$('dnext'))$('dnext').click()});
 refresh().catch(e=>{document.querySelector('.wrap').innerHTML=`<div class="msg err">${esc(e.message)}</div>`});
 </script></body></html>"""

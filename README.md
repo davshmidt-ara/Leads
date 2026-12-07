@@ -19,9 +19,16 @@ pip install pyarrow                           # only extra package; needed for t
 python -m leadgen app fruits                  # open http://127.0.0.1:8000
 ```
 Set a latitude, longitude and radius, click "Show types in this area", pick business types, click
-"Find leads". The first search of an area downloads about 20-60 MB and takes about 30 seconds; after
-that the area is cached. Then work the "Today" tab: open a lead, edit the message, send it yourself,
-click "I sent it".
+"Find leads" (or "Add all suggested" for the types that match your customer segments). The first search
+of an area downloads about 20-60 MB and takes about 30 seconds; after that the area is cached. Then work
+the "Today" tab: open a lead, edit the message, send it yourself, click "I sent it" - the next lead
+opens. Keep call-back notes on each lead; import any CSV (LinkedIn export, trade-show list) from
+"All leads".
+
+To share the result with someone who has no Python:
+```
+python -m leadgen snapshot fruits             # businesses/fruits/exports/lead-finder.html, opens in any browser
+```
 
 The same from the command line:
 ```
@@ -57,8 +64,11 @@ Optional keys, as environment variables: `GOOGLE_PLACES_API_KEY`, `APOLLO_API_KE
 
 ## How it works
 1. **Collect** from local directories, B2B people search, community intent posts, the inbound form and CSV import.
-2. **Dedupe**: people match on email or profile URL; businesses also on website domain and phone.
-3. **Score** 0-100 with transparent rules: segment weight, contact data, title, keywords, location, intent
+2. **Clean and dedupe**: people match on email or profile URL; businesses also on their own website domain
+   and phone. Mistyped or placeholder emails are dropped. Branches of one business become one lead,
+   marked `multi-site` (4-9 locations: one owner, bigger order) or `chain` (10+ or a national brand).
+3. **Score** 0-100 with transparent rules: segment weight, contact data (more for an email on the
+   business's own domain), title, keywords, location, intent, multi-site bonus, chain penalty
    (`hot` >= 70, `warm` >= 40, tunable in `scoring`).
 4. **Enrich**: look for a contact email on each lead's own site (robots.txt respected).
 5. **Draft** a first message and up to two follow-ups per lead, per channel, using the segment's pitch. Nothing is sent.
@@ -69,6 +79,6 @@ Create `leadgen/sources/<name>.py` with `collect(cfg, source_cfg)` yielding dict
 `name, company, title, email, phone, website, location, url, signal, notes`, register it in
 `sources/__init__.py` and add the name to `KNOWN_SOURCES` in `config.py`.
 
-Tests: `python -m unittest discover -s tests` (48 tests, offline; the Overture tests need pyarrow).
+Tests: `python -m unittest discover -s tests` (60 tests, offline; the Overture tests need pyarrow).
 
 Data: Overture Maps places are published under CDLA-Permissive-2.0 (overturemaps.org).

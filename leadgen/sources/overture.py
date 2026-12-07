@@ -8,7 +8,7 @@ Needs one extra package:  pip install pyarrow
 source config:
   {"around": [30.2672, -97.7431, 15000],            # lat, lon, radius in metres (or "bbox": [w, s, e, n])
    "categories": ["smoothie_juice_bar", "*cafe*"],   # Overture category names, wildcards allowed
-   "min_confidence": 0.6, "skip_chains": false, "per_category": 150, "limit": 1000}
+   "min_confidence": 0.6, "skip_chains": false, "chain_size": 4, "big_chain": 10, "per_category": 150, "limit": 1000}
   categories are in priority order: each gets up to per_category leads (best-documented first),
   earlier categories fill first, and the total stops at limit.
 List the categories that exist in your area with:  python -m leadgen categories <slug> [text]
@@ -30,7 +30,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from .. import geo
-from ..db import domain
+from ..db import domain, site_identity
 from ._http import UA
 
 BUCKET = "https://overturemaps-us-west-2.s3.amazonaws.com/"
@@ -229,6 +229,36 @@ def matches(row, patterns):
     return any(fnmatch.fnmatchcase(c, p) for p in patterns for c in row["cats"])
 
 
+def _tokens(text):
+    return [t for t in re.split(r"[^a-z0-9]+", text.lower()) if t]
+
+
+def suggest(keywords, cats):
+    """Category names whose words contain every word of a keyword ("juice" -> smoothie_juice_bar,
+    "bar" -> cocktail_bar but not barber), for pre-selecting business types from ICP keywords."""
+    def has(word, toks):
+        return any(t == word or t == word + "s" or t == word + "es" or t.rstrip("s") == word for t in toks)
+    out = []
+    for c in cats:
+        toks = c.split("_")
+        if any(all(has(w, toks) for w in _tokens(k)) for k in keywords if _tokens(k)):
+            out.append(c)
+    return out
+
+
+def check_patterns(rows, pats):
+    """{pattern: [close category names]} for patterns that match nothing in the area."""
+    import difflib
+    present = sorted({c for r in rows for c in r["cats"]})
+    out = {}
+    for p in pats:
+        if not any(fnmatch.fnmatchcase(c, p) for c in present):
+            bare = p.strip("*?")
+            close = [c for c in present if bare and bare in c][:5] or difflib.get_close_matches(bare, present, 5, 0.6)
+            out[p] = close
+    return out
+
+
 def best_email(emails, website):
     """Prefer a mailbox on the business's own domain; drop investor/press/no-reply addresses."""
     site = domain(website)
@@ -243,38 +273,59 @@ def best_email(emails, website):
     return sorted(emails, key=rank)[0].lower() if emails else None
 
 
+def _site(r):
+    return site_identity(r["name"], r["web"])
+
+
 def collect(cfg, sc, log=print):
     rows = in_area(sc, log)
-    chain = Counter(r["name"].lower() for r in rows)          # same name many times in one area = chain
-    chain_size = int(sc.get("chain_size", 4))
     pats = [p.lower() for p in sc.get("categories", [])]
     if not pats:
         raise ValueError('overture source needs "categories" (see: python -m leadgen categories <slug>)')
+    for pat, close in check_patterns(rows, pats).items():
+        log(f'No business type called "{pat}" in this area.'
+            + (f" Did you mean: {', '.join(close)}?" if close else " List them with: python -m leadgen categories <slug>"))
+    # Chains: the same name, or the same own website, many times in one area.
+    by_name = Counter(r["name"].lower() for r in rows)
+    by_site = Counter(d for d in (_site(r) for r in rows) if d)
+    chain = {r["name"].lower(): max(by_name[r["name"].lower()], by_site.get(_site(r), 0)) for r in rows}
+    chain_size = int(sc.get("chain_size", 4))         # this many sites = one buyer with several locations
+    big_chain = int(sc.get("big_chain", 10))           # this many (or a known brand) = buys centrally
     min_conf = float(sc.get("min_confidence", 0.6))
     picked = {}
     for r in rows:
         if r["conf"] < min_conf or not matches(r, pats):
             continue
         n = chain[r["name"].lower()]
-        if sc.get("skip_chains") and (n >= chain_size or r["brand_wd"]):
+        is_chain = n >= big_chain or bool(r["brand_wd"])
+        group = is_chain or n >= chain_size
+        if sc.get("skip_chains") and is_chain:
             continue
         r = dict(r, email=best_email(r["emails"], r["web"]))
-        best = picked.get(r["name"].lower())                   # one lead per business name
+        # One lead per chain; otherwise one per business (same generic name at two addresses = two leads)
+        key = r["name"].lower() if group else f"{r['name'].lower()}|{(r['addr'] or '').lower()}"
+        best = picked.get(key)
         rank = (bool(r["email"]), bool(r["phone"]), bool(r["web"]), r["conf"])
         if best is None or rank > best[0]:
-            picked[r["name"].lower()] = (rank, r, n)
+            picked[key] = (rank, r, (n, is_chain, group))
     per_cat, limit = int(sc.get("per_category", 150)), int(sc.get("limit", 1000))
     ordered, used = [], set()
     for pat in pats:                                           # categories in priority order
-        group = sorted((v for k, v in picked.items() if k not in used and matches(v[1], [pat])),
-                       key=lambda x: x[0], reverse=True)[:per_cat]
-        used.update(v[1]["name"].lower() for v in group)
+        group = sorted(((k, v) for k, v in picked.items() if k not in used and matches(v[1], [pat])),
+                       key=lambda kv: kv[1][0], reverse=True)[:per_cat]
+        used.update(k for k, _ in group)
+        group = [v for _, v in group]
         ordered += group
     ordered = ordered[:limit]
-    for _, r, n in ordered:
+    for _, r, (n, is_chain, group) in ordered:
         place = ", ".join(filter(None, [r["addr"], r["city"], " ".join(filter(None, [r["region"], r["postcode"]]))]))
         notes = [f"category: {r['cat']}"]
-        if n > 1:
+        if is_chain:
+            notes.append("chain: " + ("national brand" if r["brand_wd"] else "big chain")
+                         + (f", {n} locations in area" if n > 1 else ""))
+        elif group:
+            notes.append(f"multi-site: {n} locations in area")      # one owner, a bigger order
+        elif n > 1:
             notes.append(f"{n} locations in area")
         if r["socials"]:
             notes.append("social: " + r["socials"][0])

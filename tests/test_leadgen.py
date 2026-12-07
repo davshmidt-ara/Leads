@@ -15,7 +15,7 @@ from unittest import mock
 
 from leadgen import cli, config, csvio, enrich, outreach, scoring, server
 from leadgen.db import Store, keys
-from leadgen.sources import _http, apollo, osm, places, reddit
+from leadgen.sources import _http, apollo, osm, overture, places, reddit
 
 CFG = config.load("example")
 FRUITS = config.load("fruits")
@@ -387,6 +387,7 @@ class CliTests(unittest.TestCase):
 
         with mock.patch.object(config, "db_path", return_value=os.path.join(tmp, "f.db")), \
              mock.patch.object(osm, "collect", boom), mock.patch.object(reddit, "collect", lambda c, s: iter(())), \
+             mock.patch.object(overture, "collect", lambda c, s: iter(())), \
              mock.patch.dict(os.environ, {}, clear=True):
             code, out = self.run_cli("collect", "fruits")
         self.assertEqual(code, 0)

@@ -103,14 +103,15 @@ def draft(lead, cfg):
 def draft_all(store, cfg, min_score=0, limit=None, force=False):
     """Write first messages for new leads and follow-ups for leads that are due."""
     n = 0
-    for lead in store.all(min_score=min_score):
-        if limit and n >= limit:
-            break
-        wanted = lead["status"] == "new" or is_due(lead, cfg)
-        if not wanted or (lead["draft"] and not force):
-            continue
-        store.update(lead["id"], draft=draft(lead, cfg))
-        n += 1
+    with store.batch():
+        for lead in store.all(min_score=min_score):
+            if limit and n >= limit:
+                break
+            wanted = lead["status"] == "new" or is_due(lead, cfg)
+            if not wanted or (lead["draft"] and not force):
+                continue
+            store.update(lead["id"], draft=draft(lead, cfg))
+            n += 1
     return n
 
 

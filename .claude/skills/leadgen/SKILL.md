@@ -35,7 +35,10 @@ Run every command from the repo root as `python -m leadgen <command> <slug>`.
        `python -m leadgen locate "<city>"`. Then run `python -m leadgen categories <slug> [text]` to see
        which business types exist in that area and how many have an email, and put the wanted ones in
        `categories` in priority order (wildcards like `*restaurant*` work; a parent such as `bar` matches
-       all its sub-types). `per_category` caps each type; `skip_chains` drops multi-location brands.
+       all its sub-types). `per_category` caps each type. Places sharing a name or own website are
+       collapsed into one lead: 4-9 sites are marked `multi-site` (one owner, bigger order, small score
+       boost); 10+ sites or a known brand are marked `chain` (buys centrally, score penalty), and
+       `skip_chains` drops those. Tune with `chain_size` (4) and `big_chain` (10).
      - `osm`: free, no key. `area` (city name) or `around` ([lat, lon, radius_m], better for ambiguous
        names). `searches` are OpenStreetMap tags like `amenity=cafe`. `skip_chains` drops branded chains.
      - `places`: Google Places, needs `GOOGLE_PLACES_API_KEY`. Better phone and website coverage.
@@ -54,13 +57,18 @@ python -m leadgen collect <slug>                 # same from the command line: a
 python -m leadgen import <slug> list.csv --source <label>   # any CSV: LinkedIn export, trade show list
 python -m leadgen enrich <slug> --min-score 40   # find emails on the leads' own websites
 ```
-The same business found in two sources is merged (matched on email, website, phone). `enrich` reads only
+The same business found in two sources is merged (matched on email, its own website, phone; a shared
+directory page such as nhs.uk is never used to merge). Mistyped or placeholder emails (gmial.com,
+shop.com.com, example.com) are dropped on the way in, with a note on the lead. `enrich` reads only
 each lead's own public site, honours robots.txt and pauses between sites; keep `--limit` modest.
 
 **The interactive app** (`python -m leadgen app <slug>`, then open the printed address) does the whole loop
 in a browser: choose where and what kind of business, find leads, see today's list, open a lead, edit its
-message, open it in the user's email app, and record what happened. Offer it to users who prefer clicking
-to commands. It has no password when started this way, so it only listens on the user's own computer.
+message, keep private notes, open it in the user's email app, and record what happened (the next lead then
+opens, or press `n`). It suggests business types from the segments' keywords and imports CSV files.
+Offer it to users who prefer clicking to commands. `python -m leadgen snapshot <slug>` saves the app with
+the current leads as one HTML file the user can open or share without Python (it holds contact details,
+so only share it with people who should see them). It has no password when started this way, so it only listens on the user's own computer.
 
 **Research by hand when a source is missing.** If the buyers are not in a directory (a niche B2B role,
 a new trend), use web search to find them - association member lists, "best X in <city>" articles, event

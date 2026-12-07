@@ -1,4 +1,5 @@
 """SQLite lead store with multi-key deduplication and touch tracking."""
+import contextlib
 import json
 import re
 import sqlite3
@@ -6,7 +7,8 @@ import time
 
 STATUSES = ["new", "contacted", "replied", "qualified", "won", "lost", "do_not_contact"]
 FIELDS = ["name", "company", "title", "email", "phone", "website", "location", "url", "signal", "notes"]
-EXTRA = ["segment", "score", "status", "draft", "touches", "contacted_at", "enriched_at"]
+EXTRA = ["segment", "score", "status", "draft", "touches", "contacted_at", "enriched_at", "memo"]
+ADDED_COLUMNS = {"memo": "TEXT"}  # columns added after v0.2; created on open if missing
 
 # Shared hosts: a website here says nothing about which business it is, so never dedupe on it.
 GENERIC_DOMAINS = {
@@ -31,6 +33,7 @@ CREATE TABLE IF NOT EXISTS leads (
   touches INTEGER NOT NULL DEFAULT 0,   -- outreach attempts made so far
   contacted_at REAL,                    -- time of the latest touch
   enriched_at REAL,
+  memo TEXT,                            -- the user's own notes
   raw TEXT,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
@@ -41,11 +44,62 @@ CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
 """
 
 
+EMAIL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._%+'-]{0,63}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$")
+TYPO_DOMAINS = {
+    "gmial.com", "gamil.com", "gmai.com", "gnail.com", "gmail.co", "gmail.cm", "gmaill.com", "gmail.con",
+    "yahooo.com", "yaho.com", "yahoo.co", "yahoo.con", "hotmial.com", "hotmal.com", "hotmail.co", "hotmail.con",
+    "outlok.com", "outlook.co", "outloo.com", "iclod.com", "icloud.co", "aol.co",
+}
+PLACEHOLDER_DOMAINS = {"example.com", "example.org", "domain.com", "email.com", "yourdomain.com", "test.com"}
+
+
+def check_email(email):
+    """(clean_email, None) for a usable address, or (None, reason) for one that would bounce or mislead."""
+    e = (email or "").strip().strip(".").lower()
+    if e.startswith("mailto:"):
+        e = e[7:].split("?")[0]
+    if not e:
+        return None, None
+    if not EMAIL_RE.match(e):
+        return None, "not a valid address"
+    dom = e.split("@")[1]
+    labels = dom.split(".")
+    if dom in TYPO_DOMAINS:
+        return None, "domain looks mistyped"
+    if len(labels) >= 3 and labels[-1] == labels[-2]:
+        return None, "domain looks mistyped"            # surfshop.com.com
+    if dom in PLACEHOLDER_DOMAINS:
+        return None, "placeholder address"
+    return e, None
+
+
 def domain(site):
     site = (site or "").lower().strip()
     site = re.sub(r"^https?://", "", site)
     site = re.sub(r"^www\.", "", site)
     return re.split(r"[/?#:]", site)[0]
+
+
+SECOND_LEVEL = {"co", "com", "org", "net", "ac", "gov", "edu", "ltd", "plc", "www"}
+NAME_STOP = {"the", "and", "inc", "llc", "ltd", "limited", "company", "group", "shop", "store", "services"}
+
+
+def site_identity(name, website):
+    """The website's domain if it identifies this business, else None.
+
+    A directory or listing page (nhs.uk/...?id=, wikipedia, a city portal) is shared by many unrelated
+    businesses, so it must not be used to merge leads or to count chain locations. A domain counts when
+    the URL is a homepage or the business name appears in the domain (rodericksdental.co.uk)."""
+    dom = domain(website)
+    if not dom or "." not in dom or any(dom == g or dom.endswith("." + g) for g in GENERIC_DOMAINS):
+        return None
+    labels = dom.split(".")
+    core = "".join(l for l in labels[:-1] if l not in SECOND_LEVEL)
+    words = [w for w in re.split(r"[^a-z0-9]+", (name or "").lower()) if len(w) >= 3 and w not in NAME_STOP]
+    if any(w in core for w in words):
+        return dom
+    rest = re.sub(r"^https?://[^/?#]+", "", (website or "").strip(), flags=re.I)
+    return dom if rest in ("", "/", "/index.html", "/index.php", "/home") else None
 
 
 def is_business(lead):
@@ -70,8 +124,8 @@ def keys(lead):
     if url:
         out.append("url:" + url)
     if is_business(lead):
-        dom = domain(lead.get("website"))
-        if dom and "." in dom and not any(dom == g or dom.endswith("." + g) for g in GENERIC_DOMAINS):
+        dom = site_identity(lead.get("company") or lead.get("name"), lead.get("website"))
+        if dom:
             out.append("domain:" + dom)
         digits = re.sub(r"\D", "", lead.get("phone") or "")
         if len(digits) >= 7:
@@ -91,7 +145,29 @@ class Store:
         self.conn.executescript(SCHEMA)
         self._backfill_keys()
 
+    _batching = 0
+    _pending = 0
+
+    def _commit(self):
+        self._pending += 1
+        if not self._batching or self._pending >= 500:     # long runs still become visible as they go
+            self.conn.commit()
+            self._pending = 0
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Group many writes into one transaction (thousands of rows in a second, not minutes)."""
+        self._batching += 1
+        try:
+            yield self
+        finally:
+            self._batching -= 1
+            if not self._batching:
+                self.conn.commit()
+                self._pending = 0
+
     def close(self):
+        self.conn.commit()
         self.conn.close()
 
     def _migrate(self):
@@ -103,7 +179,12 @@ class Store:
             common = ",".join(c for c in new if c in cols)
             self.conn.execute(f"INSERT INTO leads ({common}) SELECT {common} FROM leads_v1")
             self.conn.execute("DROP TABLE leads_v1")
-            self.conn.commit()
+            self._commit()
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(leads)")]
+        for col, kind in ADDED_COLUMNS.items():
+            if cols and col not in cols:
+                self.conn.execute(f"ALTER TABLE leads ADD COLUMN {col} {kind}")
+        self._commit()
 
     def _backfill_keys(self):
         rows = self.conn.execute(
@@ -111,7 +192,7 @@ class Store:
         for r in rows:
             self._add_keys(r["id"], keys(dict(r)))
         if rows:
-            self.conn.commit()
+            self._commit()
 
     def _add_keys(self, lead_id, ks):
         self.conn.executemany("INSERT OR IGNORE INTO lead_keys (key, lead_id) VALUES (?, ?)",
@@ -130,6 +211,13 @@ class Store:
         """Insert a lead. Returns True if new, False if it matched an existing lead
         (in which case empty fields on the existing row are filled in)."""
         clean = {f: str(lead[f]).strip() for f in FIELDS if lead.get(f) and str(lead[f]).strip()}
+        if clean.get("email"):
+            good, problem = check_email(clean["email"])
+            if good:
+                clean["email"] = good
+            else:
+                note = f"email removed ({problem}): {clean.pop('email')}"
+                clean["notes"] = "; ".join(filter(None, [clean.get("notes"), note]))
         ks = keys(clean)
         if not ks:
             return False
@@ -142,14 +230,14 @@ class Store:
                 self.conn.execute(f"UPDATE leads SET {sets}, updated_at=? WHERE id=?",
                                   (*fills.values(), now, row["id"]))
             self._add_keys(row["id"], keys({**dict(row), **fills}))
-            self.conn.commit()
+            self._commit()
             return False
         cols = ["source", "raw", "created_at", "updated_at", *clean]
         vals = [source, json.dumps(lead, default=str), now, now, *clean.values()]
         cur = self.conn.execute(
             f"INSERT INTO leads ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
         self._add_keys(cur.lastrowid, ks)
-        self.conn.commit()
+        self._commit()
         return True
 
     def get(self, lead_id):
@@ -181,7 +269,7 @@ class Store:
             row = self.get(lead_id)
             if row:
                 self._add_keys(lead_id, keys(row))
-        self.conn.commit()
+        self._commit()
 
     def mark(self, lead_id, status):
         """Record an outcome. 'contacted' counts as one more touch and clears the draft,
@@ -200,7 +288,7 @@ class Store:
         ids = [r[0] for r in self.conn.execute("SELECT id FROM leads WHERE source=?", (source,))]
         self.conn.executemany("DELETE FROM lead_keys WHERE lead_id=?", [(i,) for i in ids])
         self.conn.execute("DELETE FROM leads WHERE source=?", (source,))
-        self.conn.commit()
+        self._commit()
         return len(ids)
 
     def stats(self):

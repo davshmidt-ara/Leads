@@ -103,7 +103,7 @@ def make_handler(slug, open_app=False, home="landing"):
                     if self.headers.get("X-Leadgen") != "1":      # blocks cross-site form posts
                         return self._json(403, {"error": "Not allowed."})
                     n = int(self.headers.get("Content-Length") or 0)
-                    if n > 200_000:
+                    if n > (6_000_000 if name == "import" else 200_000):
                         return self._json(413, {"error": "Too large."})
                     arg = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
                     if not isinstance(arg, dict):
