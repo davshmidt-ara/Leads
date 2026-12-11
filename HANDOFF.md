@@ -5,7 +5,12 @@ Read this first in a new session, then README.md and .claude/skills/leadgen/SKIL
 ## State (v0.4)
 - Branch `claude/sleepy-babbage-p875vh`. Toolkit in `leadgen/`, skill in `.claude/skills/leadgen/`.
 - Worked example: `businesses/fruits/` (fictional fruit supplier, Austin TX).
-- 60 offline tests pass: `python -m unittest discover -s tests` (needs `pip install pyarrow`).
+- 63 offline tests pass: `python -m unittest discover -s tests` (needs `pip install pyarrow`).
+
+## Projects with channel test runs (2026-12-11)
+`businesses/splitlocal` (Split Local guest app), `businesses/legacylift` (Baltic digitization),
+`businesses/noah` (Noah Football Group). Each has business.json, channels.json and TEST_RUN.md with the
+verdict and a two-week outreach test. The user's Puru project is deliberately excluded.
 
 ## What has run against real data
 - **Overture source: yes.** Read live from the public S3 bucket (release 2026-10-21.0). For the fruit

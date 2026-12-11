@@ -49,6 +49,16 @@ Run every command from the repo root as `python -m leadgen <command> <slug>`.
 4. **Check.** `python -m leadgen doctor <slug>` validates the config, API keys and network access.
    Fix everything it flags before collecting. API keys are environment variables; never write them to files.
 
+## 1b. Test channels before committing to one
+
+When it is unclear where the clients are, write `businesses/<slug>/channels.json` with 3-6 competing
+channels (direct buyers, resellers/partners with a `leverage` estimate, other cities, and `"kind": "manual"`
+entries for channels open data can't reach, with `how` to test them), run `python -m leadgen testrun <slug>`,
+then check the samples by hand: a category can be mislabelled (in Split most "hotels" are apartments; "property
+management" was mostly estate agents). Write the verdict and a two-week outreach test (sample size and a
+success threshold per channel) to `businesses/<slug>/TEST_RUN.md`. A segment can have its own `cta` when
+the ask differs (partners vs direct buyers).
+
 ## 2. Build the list
 
 ```

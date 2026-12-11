@@ -62,6 +62,15 @@ python -m leadgen draft acme --min-score 40 && python -m leadgen next acme
 ```
 Optional keys, as environment variables: `GOOGLE_PLACES_API_KEY`, `APOLLO_API_KEY`.
 
+## Find the best channel for a business (test runs)
+List the channels you want to compare in `businesses/<slug>/channels.json` (area + business types, plus
+"leverage" = end customers one deal brings, or `"kind": "manual"` for channels open data can't measure), then:
+```
+python -m leadgen testrun <slug>              # collects each channel, scores it, ranks them
+```
+It writes `exports/testrun.md`. Each lead's source is its channel, so after outreach the Results tab shows
+which channel actually replies. Worked examples: `businesses/splitlocal`, `legacylift`, `noah` (see their TEST_RUN.md).
+
 ## How it works
 1. **Collect** from local directories, B2B people search, community intent posts, the inbound form and CSV import.
 2. **Clean and dedupe**: people match on email or profile URL; businesses also on their own website domain
@@ -79,6 +88,6 @@ Create `leadgen/sources/<name>.py` with `collect(cfg, source_cfg)` yielding dict
 `name, company, title, email, phone, website, location, url, signal, notes`, register it in
 `sources/__init__.py` and add the name to `KNOWN_SOURCES` in `config.py`.
 
-Tests: `python -m unittest discover -s tests` (60 tests, offline; the Overture tests need pyarrow).
+Tests: `python -m unittest discover -s tests` (63 tests, offline; the Overture tests need pyarrow).
 
 Data: Overture Maps places are published under CDLA-Permissive-2.0 (overturemaps.org).

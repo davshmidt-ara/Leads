@@ -6,7 +6,8 @@ Sequence: first message, then one follow-up per entry in outreach.followup_days
 Template keys (outreach.templates, or per segment in icp.segments[].templates):
   email, email_followup_1, email_followup_2, dm, dm_followup_1, call, call_followup_1, community
 Placeholders: {first_name} {name} {company} {signal} {offer} {pitch} {cta} {sender} {business} {location}
-  {pitch} is the matched segment's "pitch" line, falling back to the offer summary.
+  {pitch} is the matched segment's "pitch" line, falling back to the offer summary; {cta} likewise
+  uses the segment's own "cta" when it has one.
 """
 import re
 import time
@@ -42,8 +43,8 @@ DEFAULTS = {
                         "{cta}\n\n{sender}\n\n(Reply 'stop' and I won't email again.)",
     "dm": "Hi {first_name}, {pitch} {cta}",
     "dm_followup_1": "Hi {first_name}, just bumping this in case it got buried. {cta}",
-    "call": "Call opener: Hi, this is {sender} from {business}. Who handles purchasing at {company}? ... {pitch} {cta}",
-    "call_followup_1": "Second call: Hi, {sender} from {business} again - I called earlier this week. {cta}",
+    "call": "Call opener: Hi, this is {sender}. Who is the right person at {company} to speak to about this? ... {pitch} {cta}",
+    "call_followup_1": "Second call: Hi, {sender} again - I called earlier this week. {cta}",
     "community": "Helpful reply to: \"{signal}\"\n\nShare genuinely useful advice first; mention {business} only if "
                  "it directly helps and the community allows it. {offer}",
 }
@@ -94,7 +95,7 @@ def draft(lead, cfg):
                  company=lead.get("company") or lead.get("name") or "your team",
                  signal=lead.get("signal") or "", offer=cfg["offer"].get("summary", ""),
                  pitch=seg.get("pitch") or cfg["offer"].get("summary", ""),
-                 cta=cfg["offer"].get("cta", ""), sender=o.get("sender", ""), business=cfg["name"],
+                 cta=seg.get("cta") or cfg["offer"].get("cta", ""), sender=o.get("sender", ""), business=cfg["name"],
                  location=lead.get("location") or "")
     text = tpl.format_map(vals)
     return re.sub(r"\n{3,}", "\n\n", text).strip()

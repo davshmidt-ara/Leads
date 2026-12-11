@@ -144,6 +144,14 @@ class OutreachTests(unittest.TestCase):
         self.assertIn("ripe-to-blend", self.store.get(1)["draft"])
         self.assertIn("Hi there", self.store.get(1)["draft"])
 
+    def test_segment_cta_overrides_offer_cta(self):
+        import copy
+        cfg = copy.deepcopy(FRUITS)
+        next(s for s in cfg["icp"]["segments"] if s["name"] == "juice_bars")["cta"] = "Free crate on Friday?"
+        lead = {"company": "Zest", "email": "hi@zest.co", "notes": "juice bar", "source": "osm", "touches": 0}
+        self.assertIn("Free crate on Friday?", outreach.draft(lead, cfg))
+        self.assertIn(FRUITS["offer"]["cta"], outreach.draft({**lead, "notes": "cafe"}, cfg))
+
     def test_followup_sequence(self):
         self.store.add("import", {"name": "Sam Lee", "title": "Owner", "email": "s@x.com", "company": "X"})
         outreach.draft_all(self.store, CFG)

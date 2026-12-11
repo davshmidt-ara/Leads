@@ -108,6 +108,8 @@ def main(argv=None):
     s.add_argument("--source", required=True)
     s = add("app", "open the interactive Lead Finder on this computer")
     s.add_argument("--port", type=int, default=8000)
+    s = add("testrun", "try the channels in channels.json on real data and compare them")
+    s.add_argument("--only", nargs="*", help="channel names to run (default: all)")
     s = add("snapshot", "save the app with your current leads as one HTML file to open or share")
     s.add_argument("--out", help="file to write (default: businesses/<slug>/exports/lead-finder.html)")
     s = add("serve", "run the landing page, lead form and dashboard")
@@ -140,6 +142,17 @@ def main(argv=None):
             if not sc:
                 sys.exit('Add "overture": {"around": [lat, lon, radius_m]} to sources in business.json first.')
             _table([{"category": c, "places": n, "with_email": m} for c, n, m in overture.categories(sc, a.text)[:200]])
+            return 0
+        if a.cmd == "testrun":
+            from . import testrun
+            out = testrun.run(a.slug, a.only)
+            d = os.path.join(config.business_dir(a.slug), "exports")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "testrun.json"), "w") as f:
+                json.dump(out, f, indent=1)
+            with open(os.path.join(d, "testrun.md"), "w") as f:
+                f.write(testrun.report(out))
+            print("\n" + testrun.table(out) + f"\n\nFull results: {d}/testrun.md")
             return 0
         if a.cmd == "snapshot":
             from . import snapshot
